@@ -11,6 +11,8 @@ from ginga.canvas.types.basic import Polygon, Text
 
 from pypeit.slittrace import SlitTraceSet
 
+from . import display_geometry
+
 
 class SlitOverlay:
     def __init__(self, dc) -> None:
@@ -29,6 +31,7 @@ class SlitOverlay:
     def build(
         self,
         slittraceset_dict: Dict[str, SlitTraceSet],
+        transforms: Dict[str, np.ndarray],
         canvas,
         slit_names: Optional[Dict[str, str]] = None,
         show_labels: bool = False,
@@ -41,7 +44,12 @@ class SlitOverlay:
         Parameters
         ----------
         slittraceset_dict : dict
-            Mapping of mosaic index → SlitTraceSet.
+            Mapping of detector or mosaic name (e.g. ``"DET01"``, ``"MSC02"``)
+            → SlitTraceSet.
+        transforms : dict
+            Transforms from the spectrograph's ``qlview_display_transforms``
+            method, which place each detector or mosaic in the display image.
+            Slit traces without a transform are not drawn.
         canvas : DrawingCanvas
             Canvas already attached to the viewer. Caller must clear it first.
         slit_names : dict, optional
@@ -52,41 +60,29 @@ class SlitOverlay:
         Returns
         -------
         dict
-            Mapping of slit key → Polygon.
+            Mapping of slit key → Polygon.  Slit keys include the detector or
+            mosaic name (e.g. ``"MSC03:S406"``; see
+            :func:`~pypeit.display.qlview.display_geometry.slit_key`), because
+            SPAT_IDs repeat across detectors.
         """
         self.slit_polys.clear()
         self.slit_labels.clear()
         self._labels_visible = show_labels
 
-        # Compute cumulative spatial offsets for each mosaic in sorted order.
-        # Each mosaic image produced by build_image_mosaic has width == nspat of
-        # its SlitTraceSet; we accumulate these so that each MSC's slits are
-        # placed at the correct absolute column in the concatenated display image.
-        sorted_keys = sorted(slittraceset_dict.keys(), key=lambda k: int(k))
-        cumulative_x: dict = {}
-        _offset = 0
-        for _k in sorted_keys:
-            cumulative_x[_k] = _offset
-            _offset += slittraceset_dict[_k].nspat
-
-        for msc_idx, slittrace in slittraceset_dict.items():
-            spatial_ids = slittrace.spat_id
-            left_init = slittrace.left_init.T
-            right_init = slittrace.right_init.T
+        for detname, slittrace in display_geometry.display_slits(
+            slittraceset_dict, transforms
+        ).items():
+            tform = transforms[detname]
             sampling = max(1, slittrace.nspec // 20)
-            y_values_left = np.arange(slittrace.nspec)[::sampling]
-            y_values_right = np.arange(slittrace.nspec)[::sampling][::-1]
-            x_offset = cumulative_x[msc_idx]
 
             # Label position: left edge of slit, 85% down (near bottom)
             label_row = int(0.85 * slittrace.nspec)
 
-            for idx, spat_id in enumerate(spatial_ids):
-                slit_key = f"S{spat_id}"
-                x_vals = np.concatenate(
-                    (left_init[idx][::sampling], right_init[idx][::-sampling]), axis=0
-                ) + x_offset
-                y_vals = np.concatenate((y_values_left, y_values_right), axis=0)
+            for idx, spat_id in enumerate(slittrace.spat_id):
+                slit_key = display_geometry.slit_key(detname, spat_id)
+                x_vals, y_vals = display_geometry.slit_outline(
+                    slittrace, tform, idx, sampling=sampling
+                )
                 poly = Polygon(
                     list(zip(x_vals.tolist(), y_vals.tolist())),
                     color="green",
@@ -101,10 +97,11 @@ class SlitOverlay:
                 label_text = slit_key
                 if slit_names and slit_key in slit_names:
                     label_text = f"{slit_key} ({slit_names[slit_key]})"
-                label_x = float(left_init[idx][label_row]) + x_offset
-                label_y = float(label_row)
+                label_x, label_y = display_geometry.to_display(
+                    tform, label_row, slittrace.left_init[label_row,idx]
+                )
                 label = Text(
-                    label_x, label_y, label_text,
+                    float(label_x), float(label_y), label_text,
                     color="yellow",
                     fontsize=10,
                     rot_deg=90,
@@ -152,8 +149,8 @@ class SlitOverlay:
         Parameters
         ----------
         slit_key : str
-            The slit identifier (e.g. ``"S1234"``) whose polygon should be
-            highlighted.
+            The slit identifier (e.g. ``"MSC03:S1234"``) whose polygon
+            should be highlighted.
         canvas : DrawingCanvas
             The Ginga canvas that holds the slit overlay objects.
 
@@ -173,8 +170,8 @@ class SlitOverlay:
         Parameters
         ----------
         slit_key : str
-            The slit identifier (e.g. ``"S1234"``) whose polygon should be
-            deactivated.
+            The slit identifier (e.g. ``"MSC03:S1234"``) whose polygon
+            should be deactivated.
         canvas : DrawingCanvas
             The Ginga canvas that holds the slit overlay objects.
 

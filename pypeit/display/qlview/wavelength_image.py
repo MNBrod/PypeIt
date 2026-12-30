@@ -6,9 +6,9 @@ The primary entry points are:
 
 * :func:`find_triplets` — discover matching WaveCalib/Tilts/Slits file triplets
   in a Calibrations directory.
-* :func:`build_waveimg_mosaic` — load or compute a per-MSC wavelength image for
-  each triplet and concatenate them into a single array whose spatial axis
-  matches the concatenated display image produced by the spectrograph's
+* :func:`build_waveimg_mosaic` — load or compute the wavelength image for
+  each triplet (a single detector or a mosaic) and place them into a single
+  array in the frame of the display image produced by the spectrograph's
   ``qlview_display_image`` method.
 """
 
@@ -19,9 +19,11 @@ import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .display_geometry import calib_detname, place_in_display, slit_key
 
 logger = logging.getLogger(__name__)
 
@@ -152,14 +154,19 @@ def _build_one_mosaic(
 def build_waveimg_mosaic(
     cal_path: str,
     matched_triplets: List[Triplet],
+    transforms: Dict[str, np.ndarray],
+    shape: Tuple[int, int],
     log: Optional[logging.Logger] = None,
 ) -> Tuple[np.ndarray, list]:
-    """Build the full-mosaic wavelength image from a list of calibration triplets.
+    """Build the wavelength image for the display image from a list of calibration triplets.
 
-    Each triplet is processed concurrently (one thread per MSC), then the
-    resulting per-MSC arrays are padded to a common nspec and concatenated along
-    the spatial axis, matching the display image layout produced by the
-    spectrograph's ``qlview_display_image`` method.
+    Each triplet is processed concurrently (one thread per detector or mosaic),
+    then each resulting wavelength image is placed in the display image using
+    the transform of its detector or mosaic (see
+    :func:`~pypeit.display.qlview.display_geometry.place_in_display`).  This
+    matches the display image layout produced by the spectrograph's
+    ``qlview_display_image`` method, including for calibration directories that
+    mix single detectors and mosaics.
 
     Parameters
     ----------
@@ -168,6 +175,12 @@ def build_waveimg_mosaic(
     matched_triplets : list of tuple
         Sorted list of ``(suffix, wv_file, tilt_file, slit_file)`` as returned
         by :func:`find_triplets`.
+    transforms : dict
+        Transforms from the spectrograph's ``qlview_display_transforms``
+        method, keyed by detector or mosaic name.  Triplets whose detector or
+        mosaic has no transform are skipped with a warning.
+    shape : tuple
+        Shape of the display image.
     log : logging.Logger, optional
         Logger instance.
 
@@ -175,43 +188,41 @@ def build_waveimg_mosaic(
     -------
     waveimg : numpy.ndarray
         Float32 wavelength image in the same coordinate frame as the display
-        image.
+        image; zero where there is no wavelength calibration.
     rms_data : list of tuple
-        Flat list of ``(spat_id, rms_or_None)`` pairs from all mosaics.
+        Flat list of ``(slit_key, rms_or_None)`` pairs from all placed
+        triplets.  The slit key includes the detector or mosaic name (see
+        :func:`~pypeit.display.qlview.display_geometry.slit_key`), because
+        SPAT_IDs repeat across detectors.
     """
     log = log or logger
 
+    shown = []
+    for triplet in matched_triplets:
+        detname = calib_detname(triplet[3])
+        if detname not in transforms:
+            log.warning(f'{detname} is not part of the display image; its wavelengths are '
+                        'not shown.')
+            continue
+        shown += [(detname, triplet)]
+    waveimg = np.zeros(shape, dtype=np.float32)
+    if len(shown) == 0:
+        return waveimg, []
+
     results: dict = {}
-    with ThreadPoolExecutor(max_workers=len(matched_triplets)) as executor:
-        futures = {
-            executor.submit(_build_one_mosaic, sfx, wv, tilt, slit, cal_path, log): sfx
-            for sfx, wv, tilt, slit in matched_triplets
-        }
+    with ThreadPoolExecutor(max_workers=len(shown)) as executor:
+        futures = [
+            executor.submit(_build_one_mosaic, sfx, wv, tilt, slit, cal_path, log)
+            for _, (sfx, wv, tilt, slit) in shown
+        ]
         for future in as_completed(futures):
-            sfx, waveimg, rms_list = future.result()
-            results[sfx] = (waveimg, rms_list)
+            sfx, img, rms_list = future.result()
+            results[sfx] = (img, rms_list)
 
-    # Reassemble in sorted order to match the display image spatial layout.
-    mosaic_waveimgs = []
+    # Place each image in sorted order, matching the order of the RMS list.
     rms_data = []
-    for sfx, _, _, _ in matched_triplets:
-        waveimg, rms_list = results[sfx]
-        mosaic_waveimgs.append(waveimg)
-        rms_data.extend(rms_list)
-
-    # Per-mosaic waveimgs may differ slightly in nspec due to rotation —
-    # pad to a common height before concatenating along the spatial axis,
-    # mirroring the display image assembly.
-    if len(mosaic_waveimgs) > 1:
-        max_nspec = max(img.shape[0] for img in mosaic_waveimgs)
-        padded = []
-        for img in mosaic_waveimgs:
-            deficit = max_nspec - img.shape[0]
-            if deficit > 0:
-                img = np.pad(img, ((0, deficit), (0, 0)))
-            padded.append(img)
-        waveimg = np.concatenate(padded, axis=1)
-    else:
-        waveimg = mosaic_waveimgs[0]
-
+    for detname, (sfx, _, _, _) in shown:
+        img, rms_list = results[sfx]
+        place_in_display(img, transforms[detname], waveimg)
+        rms_data.extend((slit_key(detname, spat_id), rms) for spat_id, rms in rms_list)
     return waveimg, rms_data

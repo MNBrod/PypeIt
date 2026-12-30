@@ -49,8 +49,8 @@ def _header_name(name):
     return load_spectrograph(name).header_name
 
 
-def _det_prefix(name):
-    return spectrograph_support.det_label(load_spectrograph(name), '01')[:-2]
+def _display_dets(name):
+    return sorted(load_spectrograph(name).qlview_display_transforms())
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +73,8 @@ NAMES = ['keck_deimos', 'keck_hires', 'keck_lris_blue', 'keck_lris_red_mark4', '
 
 EXPECTED = {
     'keck_deimos': dict(
-        header='DEIMOS', prefix='MSC',
+        header='DEIMOS',
+        display_dets=[f'DET0{i}' for i in range(1, 9)] + [f'MSC0{i}' for i in range(1, 5)],
         raw_cols=['Type', 'Frame No', 'Name', 'Object', 'Img Type', 'Mask Name', 'Grating',
                   'Filter', 'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'Mask/Slit', 'Grating', 'Blocking Filter', 'Last Changed'],
@@ -86,7 +87,7 @@ EXPECTED = {
                  'Blocking Filter': 'c_filter1'},
     ),
     'keck_hires': dict(
-        header='HIRES', prefix='MSC',
+        header='HIRES', display_dets=['DET01'],
         raw_cols=['Type', 'Frame No', 'Name', 'Object', 'Img Type', 'Decker', 'XDisp',
                   'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'Decker', 'XDisp', 'Filter', 'Last Changed'],
@@ -98,7 +99,7 @@ EXPECTED = {
     'keck_lris_blue': dict(
         # NOTE: The original viewer used 'MSC' here, but LRIS Blue is displayed
         # with mosaic=False, so 'DET' is correct.
-        header='LRISBLUE', prefix='DET',
+        header='LRISBLUE', display_dets=['DET01'],
         raw_cols=['Type', 'Frame No', 'Name', 'Object', 'Img Type', 'Slit/Mask', 'Grism',
                   'Dichroic', 'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'Slit/Mask', 'Grating/Grism', 'Dichroic', 'Last Changed'],
@@ -111,7 +112,7 @@ EXPECTED = {
                  'Dichroic': 'c_dichroic'},
     ),
     'keck_lris_red_mark4': dict(
-        header='LRIS', prefix='DET',
+        header='LRIS', display_dets=['DET01'],
         raw_cols=['Type', 'Frame No', 'Name', 'Object', 'Img Type', 'Slit/Mask', 'Grating',
                   'Grating Angle', 'Dichroic', 'Binning', 'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'Slit/Mask', 'Grating/Grism', 'Grating Angle', 'Dichroic',
@@ -130,7 +131,7 @@ EXPECTED = {
                  'Binning': 'c_binning'},
     ),
     'keck_mosfire': dict(
-        header='MOSFIRE', prefix='DET',
+        header='MOSFIRE', display_dets=['DET01'],
         raw_cols=['Type', 'Frame No', 'Name', 'Dither Pos', 'Object', 'Img Type', 'Mask Name',
                   'Obs Mode', 'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'CSU Mask', 'Filter', 'Dispname', 'Slit Width',
@@ -144,7 +145,7 @@ EXPECTED = {
                  'Dispname': 'c_dispname', 'Slit Width': 'c_slitwid'},
     ),
     'keck_nirspec_high': dict(
-        header='NIRSPEC', prefix='DET',
+        header='NIRSPEC', display_dets=['DET01'],
         raw_cols=['Type', 'Frame No', 'Name', 'Object', 'Img Type', 'Filter 1', 'Filter 2',
                   'Slit', 'Exp Time', 'Last Changed'],
         red_cols=['Type', 'Name', 'Slit', 'Filter 1', 'Filter 2', 'Last Changed'],
@@ -204,9 +205,9 @@ def test_columns(name):
 
 
 @pytest.mark.parametrize('name', NAMES)
-def test_header_name_and_det_prefix(name):
+def test_header_name_and_display_dets(name):
     assert _header_name(name) == EXPECTED[name]['header']
-    assert _det_prefix(name) == EXPECTED[name]['prefix']
+    assert _display_dets(name) == EXPECTED[name]['display_dets']
 
 
 @pytest.mark.parametrize('name', NAMES)
@@ -586,8 +587,8 @@ def test_reductions_tracked_separately(qtbot):
     assert plugin.reduction_summary_label.get_text() == 'No reductions yet'
 
     # The same slit reduced on two frames
-    plugin._make_reduction_row('DET01_1653_113046', 'S1653', '/raw/a.fits', '11:30:46')
-    plugin._make_reduction_row('DET01_1653_113512', 'S1653', '/raw/b.fits', '11:35:12')
+    plugin._make_reduction_row('DET01_1653_113046', 'DET01:S1653', '/raw/a.fits', '11:30:46')
+    plugin._make_reduction_row('DET01_1653_113512', 'DET01:S1653', '/raw/b.fits', '11:35:12')
     rows = plugin.reduction_control_elements
     assert len(rows) == 2 and plugin.vbox_reductions.num_children() == 2
     # Newest first, in the displayed (Qt layout) order; Ginga's own child
@@ -599,7 +600,7 @@ def test_reductions_tracked_separately(qtbot):
     # The first reduction finishing updates only its own row
     plugin.file_backend.done_dirs.add('/redux/DET01_1653_113046')
     plugin._check_reduction_complete('DET01_1653_113046', '/redux/DET01_1653_113046',
-                                     'S1653', '/redux/x.log')
+                                     'DET01:S1653', '/redux/x.log')
     first, second = rows['DET01_1653_113046'], rows['DET01_1653_113512']
     assert first['status'] == 'done' and first['spec1d_path'].startswith('/redux/DET01_1653_113046')
     assert second['status'] == 'running' and second['spec1d_path'] is None
@@ -609,7 +610,9 @@ def test_reductions_tracked_separately(qtbot):
 def test_clear_finished_reductions(qtbot):
     plugin = _reductions_plugin(qtbot)
     for i, status in enumerate(['done', 'running', 'failed']):
-        plugin._make_reduction_row(f'DET01_100{i}_120000', f'S100{i}', '/raw/a.fits', '12:00:00')
+        plugin._make_reduction_row(
+            f'DET01_100{i}_120000', f'DET01:S100{i}', '/raw/a.fits', '12:00:00'
+        )
         plugin._set_reduction_status(f'DET01_100{i}_120000', status, status)
     assert plugin.reduction_summary_label.get_text() == '1 running \u00b7 1 done \u00b7 1 failed'
 

@@ -116,6 +116,8 @@ Testing
   shifted relative to the nominal positions.
 - Added tests for the PypeIt viewer, its overlays and panels, and its
   communication with the scripts.
+- Added tests for ``pypeit_qlview`` with calibrations that mix single
+  detectors and mosaics, including the DEIMOS display transforms.
 
 
 Under-the-hood Improvements
@@ -126,6 +128,10 @@ Under-the-hood Improvements
   provide archived order widths for orders inserted by
   ``[calibrations][[slitedges]] add_missed_orders``; currently only Keck/ESI
   does.
+- Added the ``qlview_display_transforms`` method to the ``Spectrograph``
+  classes, which places each detector and mosaic in the ``pypeit_qlview``
+  display image.  ``pypeit.display.qlview.spectrograph_support.det_label`` has
+  been removed.
 - Added the ``PypeItRemote`` ginga plugin and ``pypeit.display.remote``, which
   connect the PypeIt viewer and the scripts through a local port.
 - ``EdgeTraceSet``, ``FlatImages``, ``WaveTilts`` and ``ScatteredLight`` have
@@ -184,4 +190,24 @@ Bug Fixes
   illumination profile (e.g., JWST/NIRSpec).
 - ``pypeit_chk_tilts`` failed if the Slits file was written by a previous
   version of PypeIt.  It now shows the tilts without the slits.
+- ``pypeit_qlview`` now supports calibrations that mix single detectors and
+  mosaics, e.g., DEIMOS calibrations reduced with ``detnum = 1, (2,6), (3,7),
+  (4,8)`` when detector 5 is not usable.  Previously, the viewer named every
+  set of slits after a mosaic, so the ``DET01`` slits were reduced with
+  ``--slitspatnum MSC01:...`` and the reduction failed, and it placed the
+  slits of each mosaic using the widths of the calibrations instead of the
+  display image, so the ``DET01`` slits and those of the following mosaics
+  were drawn offset by up to ~18 pixels.  Object traces and wavelength images
+  are placed the same way.
+- ``pypeit_qlview`` manual extraction now identifies a mosaic by its tuple
+  of detectors (e.g., ``(2,6):...`` for DEIMOS ``MSC02``).  Previously it used
+  the mosaic number, which ``pypeit_ql`` read as a single detector (e.g.,
+  ``DET02``), so the aperture was not applied.
+- ``pypeit_qlview`` now names slits by their detector or mosaic and
+  ``SPAT_ID`` (e.g., ``MSC03:S406``).  ``SPAT_ID`` values repeat across
+  detectors and mosaics, but the viewer identified slits by ``SPAT_ID``
+  alone, so a slit with the same ``SPAT_ID`` as a slit on another detector was
+  not drawn, was missing from the slit list, and was reduced with the first
+  detector or mosaic that had that ``SPAT_ID``.  The wavelength RMS labels
+  are named the same way.
 

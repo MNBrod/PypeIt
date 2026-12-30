@@ -143,6 +143,7 @@ from .backends import (
     RemoteFileBrowserBackend,
     RemoteReductionBackend,
 )
+from . import display_geometry
 from . import spectrograph_support
 from .calib_utils import (
     check_calib_versions,
@@ -254,6 +255,12 @@ class QLView(GingaPlugin.LocalPlugin):
         # image is selected.
         self._rendered_cal_config: Dict[str, str] = {}
 
+        # Transforms from each detector/mosaic to the display image, for the
+        # raw file they were computed for; see _display_transforms.
+        self._display_transforms_cache: Optional[
+            Tuple[Optional[str], Dict[str, np.ndarray]]
+        ] = None
+
         # True while cal_status_label shows the "select a setup folder" hint,
         # so the hint can be cleared without overwriting other status messages.
         self._showing_calib_hint: bool = False
@@ -265,13 +272,12 @@ class QLView(GingaPlugin.LocalPlugin):
         self.manual_extract_mode: bool = False
         self._manual_x: Optional[float] = None
         self._manual_y: Optional[float] = None
-        self._manual_det_label: Optional[str] = None
         self._manual_spat_det: Optional[float] = None
         self._manual_slit_key: Optional[str] = None
         self.manual_extract_canvas: Optional[DrawingCanvas] = None
         # Lock protecting the manual extraction state fields above.  All reads
-        # and writes of _manual_x / _manual_y / _manual_det_label /
-        # _manual_spat_det / _manual_slit_key must hold this lock.
+        # and writes of _manual_x / _manual_y / _manual_spat_det /
+        # _manual_slit_key must hold this lock.
         self._manual_lock = threading.Lock()
 
         icondir = self.fv.iconpath
@@ -673,7 +679,6 @@ class QLView(GingaPlugin.LocalPlugin):
             with self._manual_lock:
                 self._manual_x = None
                 self._manual_y = None
-                self._manual_det_label = None
                 self._manual_spat_det = None
                 self._manual_slit_key = None
             self.state.manual_extract_str = None
@@ -721,36 +726,20 @@ class QLView(GingaPlugin.LocalPlugin):
             return
 
         # Find which detector/slit contains the click
-        det_label = None
-        spat_det = x
-        found_det_idx = None
-        found_slit_key = None
-        x_offsets = self._msc_x_offsets()
-        for det_idx, slits in self.state.slittracesets.items():
-            if slits is None:
-                continue
-            offset = x_offsets.get(det_idx, 0)
-            spec_row = int(np.clip(np.round(y), 0, slits.nspec - 1))
-            left = slits.left_init[spec_row] + offset
-            right = slits.right_init[spec_row] + offset
-            for i in range(slits.nslits):
-                if left[i] < x < right[i]:
-                    found_det_idx = det_idx
-                    found_slit_key = f"S{slits.spat_id[i]}"
-                    det_label = spectrograph_support.det_label(self.spectrograph, det_idx)
-                    spat_det = x - offset
-                    break
-            if det_label:
-                break
-
-        if det_label is None:
+        found = display_geometry.find_slit(
+            self.state.slittracesets, self._display_transforms(), x, y
+        )
+        if found is None:
             self.logger.warning("Manual extract click did not land inside any slit.")
             return
+        detname, slit_idx, spec_det, spat_det = found
+        found_slit_key = display_geometry.slit_key(
+            detname, self.state.slittracesets[detname].spat_id[slit_idx]
+        )
 
         with self._manual_lock:
             self._manual_x = x
             self._manual_y = y
-            self._manual_det_label = det_label
             self._manual_spat_det = spat_det
             self._manual_slit_key = found_slit_key
 
@@ -760,7 +749,9 @@ class QLView(GingaPlugin.LocalPlugin):
             fwhm = 3.0
             self.fwhm_box.set_text("3.0")
 
-        extract_str = f"{int(found_det_idx)}:{spat_det:.1f}:{y:.1f}:{fwhm:.1f}"
+        # The aperture is in the frame of the detector/mosaic of the slit.
+        det_id = display_geometry.manual_extract_det(self.spectrograph, detname)
+        extract_str = f"{det_id}:{spat_det:.1f}:{spec_det:.1f}:{fwhm:.1f}"
         self.state.manual_extract_str = extract_str
         self.manual_extract_params_entry.set_text(extract_str)
         self._draw_manual_extract_marker(x, y, fwhm)
@@ -805,8 +796,9 @@ class QLView(GingaPlugin.LocalPlugin):
         Deactivates (reverts to green) the previously active slit polygon on
         :attr:`slit_canvas`, then activates (highlights blue) the newly
         selected slit.  The slit key is extracted from the first token of the
-        combo item text because entries are formatted as ``"S{spat_id} (name)"``
-        or simply ``"S{spat_id}"``.
+        combo item text because entries are formatted as
+        ``"{detname}:S{spat_id} (name)"`` or simply ``"{detname}:S{spat_id}"``;
+        see :func:`~pypeit.display.qlview.display_geometry.slit_key`.
 
         Parameters
         ----------
@@ -876,11 +868,14 @@ class QLView(GingaPlugin.LocalPlugin):
         """
         with self._manual_lock:
             manual_slit_key = self._manual_slit_key
-        if self.state.manual_extract_str and manual_slit_key:
+        manual = bool(self.state.manual_extract_str) and manual_slit_key is not None
+        if manual:
+            # For manual extraction, reduce the slit that was clicked.
             slit_key = manual_slit_key
         else:
-            slit_key = self.slit_list_box.get_text().split()[0]
-        if not slit_key:
+            text = self.slit_list_box.get_text().split()
+            slit_key = text[0] if len(text) > 0 else ""
+        if len(slit_key) == 0:
             self.logger.error("No slit selected for reduction.")
             return
 
@@ -922,22 +917,21 @@ class QLView(GingaPlugin.LocalPlugin):
             self.logger.error("No slit traces loaded. Render slits first.")
             return
 
-        # Figure out which slit we're supposed to reduce and assemble the arguement
-        # for it.
-        slit_id = slit_key[1:] if slit_key.startswith("S") else slit_key
-        det_label: Optional[str] = None
-        for det_idx, slittrace in self.state.slittracesets.items():
-            if slittrace is None:
-                continue
-            for spat_id in slittrace.spat_id:
-                if slit_key == f"S{spat_id}":
-                    det_label = spectrograph_support.det_label(self.spectrograph, det_idx)
-                    break
-            if det_label:
-                break
-
-        if not det_label:
-            self.logger.error(f"Could not resolve detector index for slit {slit_key}.")
+        # Figure out which slit we're supposed to reduce and assemble the argument
+        # for it.  The slit key gives the detector/mosaic as named by the
+        # calibrations (e.g. DET01 or MSC02) and the SPAT_ID within it; SPAT_IDs
+        # repeat across detectors, so the SPAT_ID alone does not identify the
+        # slit.
+        try:
+            det_label, slit_id = display_geometry.parse_slit_key(slit_key)
+        except ValueError as exc:
+            self.logger.error(f"Cannot reduce slit: {exc}")
+            return
+        if (
+            det_label not in self.state.slittracesets
+            or slit_id not in self.state.slittracesets[det_label].spat_id
+        ):
+            self.logger.error(f"Slit {slit_key} is not in the loaded slit traces.")
             return
 
         # Generate a unique directory for each reduction, to keep everything
@@ -1077,7 +1071,7 @@ class QLView(GingaPlugin.LocalPlugin):
             Output directory created for this reduction job (under
             ``self.state.redux_path``).
         slit_key : str
-            Slit identifier string (e.g. ``"S1234"``).
+            Slit identifier string (e.g. ``"MSC03:S1234"``).
         log_path : str
             Absolute path to the reduction log file checked for error strings.
         coadd2d : bool, optional
@@ -1143,7 +1137,7 @@ class QLView(GingaPlugin.LocalPlugin):
         run_dir : str
             Reduction output directory to search for output files.
         slit_key : str
-            Slit identifier (e.g. ``"S1234"``), used in status messages.
+            Slit identifier (e.g. ``"MSC03:S1234"``), used in status messages.
         log_path : str
             Absolute path to the reduction log file.
         raw_path : str, optional
@@ -1260,7 +1254,8 @@ class QLView(GingaPlugin.LocalPlugin):
         redux_id : str
             Reduction ID; keys the row in :attr:`reduction_control_elements`.
         slit_key : str
-            Slit identifier (e.g. ``"S1234"``), shown in the status label.
+            Slit identifier (e.g. ``"MSC03:S1234"``), shown in the status
+            label.
         raw_path : str
             Raw FITS file that was reduced.
         start_time : str
@@ -1524,6 +1519,7 @@ class QLView(GingaPlugin.LocalPlugin):
 
         paths: Dict[int, dict] = {}
         step = 10  # subsample spectral rows for canvas performance
+        transforms = self._display_transforms()
 
         for i in range(sobjs.nobj):
             sobj = sobjs[i]
@@ -1532,26 +1528,27 @@ class QLView(GingaPlugin.LocalPlugin):
                 continue
             nspec = len(trace)
 
-            # Compute spatial offset for multi-detector mosaics (0 for single-det)
-            det_str = sobj.DET or "01"
-            det_num = int(det_str[-2:]) if len(det_str) >= 2 else 1
-            slitset = (
-                self.state.slittracesets.get(f"{det_num:02d}")
-                if self.state.slittracesets
-                else None
-            )
-            x_offset = self._msc_x_offsets().get(f"{det_num:02d}", 0)
+            # Map the trace from the frame of its detector/mosaic (e.g. DET01
+            # or MSC02) to the display image.
+            tform = transforms.get(sobj.DET)
+            if tform is None:
+                self.logger.warning(
+                    f"{sobj.DET} is not part of the display image; trace of {sobj.NAME} "
+                    "is not shown."
+                )
+                continue
 
             spec_rows = np.arange(nspec)[::step]
-            trace_x = trace[::step] + x_offset
-            pts = list(zip(trace_x.tolist(), spec_rows.tolist()))
+            trace_x, trace_y = display_geometry.to_display(tform, spec_rows, trace[::step])
+            pts = list(zip(trace_x.tolist(), trace_y.tolist()))
             path = self.dc.Path(pts, color="orange", linewidth=1.5)
             canvas.add(path, redraw=False)
 
             mid = nspec // 2
             name = sobj.NAME or str(i)
+            lbl_x, lbl_y = display_geometry.to_display(tform, mid, trace[mid])
             lbl = self.dc.Text(
-                float(trace[mid]) + x_offset, float(mid), name,
+                float(lbl_x), float(lbl_y), name,
                 color="orange", fontsize=8, rot_deg=90,
             )
             canvas.add(lbl, redraw=False)
@@ -2154,14 +2151,16 @@ class QLView(GingaPlugin.LocalPlugin):
             return
         self.slit_canvas.delete_all_objects()
         show_labels = self.show_labels_box.get_state()
-        slit_polys = self.overlay.build(slitsets, self.slit_canvas,
+        slit_polys = self.overlay.build(slitsets, self._display_transforms(), self.slit_canvas,
                                         slit_names=slit_names, show_labels=show_labels)
         self.state.slit_polys = slit_polys
         self.logger.info(f"Built {len(slit_polys)} slit polygons.")
 
         self.slit_list_box.clear()
         self._slit_combo_keys = []
-        for slit_key in sorted(self.state.slit_polys.keys()):
+        # Sort by detector/mosaic, then by SPAT_ID
+        slit_keys = sorted(self.state.slit_polys.keys(), key=display_geometry.parse_slit_key)
+        for slit_key in slit_keys:
             display = f"{slit_key} ({slit_names[slit_key]})" if slit_key in slit_names else slit_key
             self.slit_list_box.append_text(display)
             self._slit_combo_keys.append(slit_key)
@@ -2187,6 +2186,13 @@ class QLView(GingaPlugin.LocalPlugin):
             self.logger.error("No calibration set selected.")
             return
         cal_path = str(calib_dirs[1])
+        current = self.fitsimage.get_image()
+        if current is None:
+            self.logger.error("No image currently displayed; open a raw file first.")
+            return
+        # The wavelength image is built in the frame of the displayed image.
+        display_shape = current.get_data().shape
+        transforms = self._display_transforms()
         self.logger.info(f"Searching for wavelength calibration files in: {cal_path}")
 
         matched_triplets = find_triplets(cal_path)
@@ -2210,7 +2216,7 @@ class QLView(GingaPlugin.LocalPlugin):
         def _build_and_show():
             try:
                 waveimg, rms_data = build_waveimg_mosaic(
-                    cal_path, matched_triplets, log=self.logger
+                    cal_path, matched_triplets, transforms, display_shape, log=self.logger
                 )
                 self.fv.gui_do(self._display_waveimg, waveimg, rms_data)
             except PypeItDataModelError as exc:
@@ -2274,6 +2280,15 @@ class QLView(GingaPlugin.LocalPlugin):
         show the wavelength value (in Å) in the info bar instead of RA/Dec.
 
         Overlays per-slit λ RMS annotations on the slit canvas.
+
+        Parameters
+        ----------
+        waveimg : `numpy.ndarray`_
+            Wavelength image in the frame of the display image.
+        rms_data : list, optional
+            ``(slit_key, rms_or_None)`` pairs (see
+            :func:`~pypeit.display.qlview.wavelength_image.build_waveimg_mosaic`),
+            one per slit.
         """
         from pypeit.display.viewer.slitimage import SlitImage
 
@@ -2301,9 +2316,9 @@ class QLView(GingaPlugin.LocalPlugin):
             x_pos = 5.0
             line_height = max(12.0, nspec * 0.012)
             y_start = line_height
-            for i, (spat_id, rms) in enumerate(rms_data):
-                rms_str = f"{rms:.3f}" if rms is not None else "N/A"
-                label = f"\u03bb RMS S{spat_id}: {rms_str} \u00c5"
+            for i, (slit_key, rms) in enumerate(rms_data):
+                rms_str = "N/A" if rms is None else f"{rms:.3f}"
+                label = f"\u03bb RMS {slit_key}: {rms_str} \u00c5"
                 y_pos = y_start + i * line_height
                 txt = self.dc.Text(
                     x_pos, y_pos, label,
@@ -2372,52 +2387,48 @@ class QLView(GingaPlugin.LocalPlugin):
             self._update_manual_extract(float(x), float(y))
             return
 
-        x_offsets = self._msc_x_offsets()
-        for msc_idx, slits in self.state.slittracesets.items():
-            if slits is None:
-                continue
-            offset = x_offsets.get(msc_idx, 0)
-            row = int(np.clip(np.round(y), 0, slits.nspec - 1))
-            left_bound_at_y = slits.left_init[row] + offset
-            right_bound_at_y = slits.right_init[row] + offset
-
-            for i in range(slits.nslits):
-                if left_bound_at_y[i] < x < right_bound_at_y[i]:
-                    slit_id = slits.spat_id[i]
-                    slit_key = f"S{slit_id}"
-                    if slit_key in self._slit_combo_keys:
-                        self.slit_list_box.set_index(self._slit_combo_keys.index(slit_key))
-                    if self.slit_canvas is not None:
-                        if self.state.active_slit_key:
-                            self.overlay.deactivate(self.state.active_slit_key, self.slit_canvas)
-                        self.overlay.activate(slit_key, self.slit_canvas)
-                    self.state.active_slit_key = slit_key
-                    return
+        found = display_geometry.find_slit(
+            self.state.slittracesets, self._display_transforms(), float(x), float(y)
+        )
+        if found is None:
+            return
+        detname, slit_idx = found[:2]
+        slit_key = display_geometry.slit_key(
+            detname, self.state.slittracesets[detname].spat_id[slit_idx]
+        )
+        if slit_key in self._slit_combo_keys:
+            self.slit_list_box.set_index(self._slit_combo_keys.index(slit_key))
+        if self.slit_canvas is not None:
+            if self.state.active_slit_key:
+                self.overlay.deactivate(self.state.active_slit_key, self.slit_canvas)
+            self.overlay.activate(slit_key, self.slit_canvas)
+        self.state.active_slit_key = slit_key
 
     # --- Helpers ---
 
-    def _msc_x_offsets(self) -> dict:
-        """Return cumulative spatial x-offsets for each mosaic in the display image.
+    def _display_transforms(self) -> Dict[str, np.ndarray]:
+        r"""Return the transforms from each detector/mosaic to the display image.
 
-        The concatenated display image places each mosaic immediately after the
-        previous one.  The offset for MSC ``k`` is therefore the sum of
-        ``nspat`` values of all mosaics whose index is less than ``k``.
+        The transforms are provided by the spectrograph's
+        :meth:`~pypeit.spectrographs.spectrograph.Spectrograph.qlview_display_transforms`
+        for the raw file currently displayed (or its nominal layout if none
+        is), and are cached until a different raw file is displayed.
 
         Returns
         -------
         dict
-            Mapping of mosaic index string (e.g. ``"01"``) → pixel column at
-            which that mosaic begins in the concatenated display image.
+            Mapping of detector or mosaic name (e.g. ``"DET01"``,
+            ``"MSC02"``) → :math:`3\times3` affine transform from its pixel
+            coordinates to the display image; see
+            :mod:`~pypeit.display.qlview.display_geometry`.
         """
-        slittracesets = self.state.slittracesets or {}
-        sorted_keys = sorted(slittracesets.keys(), key=lambda k: int(k))
-        offsets = {}
-        cumulative = 0
-        for k in sorted_keys:
-            offsets[k] = cumulative
-            if slittracesets[k] is not None:
-                cumulative += slittracesets[k].nspat
-        return offsets
+        raw_path = self.state.raw_filepath
+        cache = self._display_transforms_cache
+        if cache is None or cache[0] != raw_path:
+            transforms = self.spectrograph.qlview_display_transforms(raw_path)
+            cache = (raw_path, transforms)
+            self._display_transforms_cache = cache
+        return cache[1]
 
     def _browse_and_update(self, path: str, which_tree: str) -> None:
         """Navigate to *path* and refresh the appropriate file-browser tree.
@@ -2629,9 +2640,13 @@ class QLView(GingaPlugin.LocalPlugin):
             tree_iterator += 1
 
     def _build_slit_names(self, slitsets: Dict[str, SlitTraceSet]) -> Dict[str, str]:
-        """Return a dict mapping slit key → OBJNAME from mask design, if available."""
+        """Return a dict mapping slit key → OBJNAME from mask design, if available.
+
+        Slit keys include the detector or mosaic name; see
+        :func:`~pypeit.display.qlview.display_geometry.slit_key`.
+        """
         names: Dict[str, str] = {}
-        for slittrace in slitsets.values():
+        for detname, slittrace in slitsets.items():
             maskdef_id_arr = getattr(slittrace, "maskdef_id", None)
             maskdef_designtab = getattr(slittrace, "maskdef_designtab", None)
             if maskdef_id_arr is None or maskdef_designtab is None:
@@ -2643,17 +2658,19 @@ class QLView(GingaPlugin.LocalPlugin):
                 if len(rows) > 0:
                     objname = str(rows['OBJNAME'][0]).strip()
                     if objname:
-                        names[f"S{spat_id}"] = objname
+                        names[display_geometry.slit_key(detname, spat_id)] = objname
         return names
 
     def open_slits_files(self, path: str) -> Dict[str, SlitTraceSet]:
-        """Read all slit-trace FITS files under *path* and return them keyed by mosaic index.
+        """Read all slit-trace FITS files under *path* and return them keyed by detector name.
 
         Searches *path* for files matching ``Slits_*.fits*`` and loads each
-        one as a :class:`~pypeit.slittrace.SlitTraceSet`.  The mosaic detector
-        index is extracted from the filename stem: for a file named
-        ``Slits_A_0_DET01.fits``, the last two characters of the last
-        ``_``-separated token before the extension give the index (``"01"``).
+        one as a :class:`~pypeit.slittrace.SlitTraceSet`; see
+        :func:`~pypeit.display.qlview.display_geometry.load_slits`.  Each is
+        keyed by the name of the detector or mosaic it was reduced with, which
+        need not be the same type for all files: e.g., DEIMOS calibrations
+        reduced with ``detnum = 1, (2,6), (3,7), (4,8)`` give ``"DET01"``,
+        ``"MSC02"``, ``"MSC03"``, and ``"MSC04"``.
 
         Parameters
         ----------
@@ -2664,17 +2681,11 @@ class QLView(GingaPlugin.LocalPlugin):
         Returns
         -------
         dict
-            Mapping of mosaic index string (e.g. ``"01"``) →
+            Mapping of detector or mosaic name (e.g. ``"DET01"``) →
             :class:`~pypeit.slittrace.SlitTraceSet`.  An empty dict is
             returned when no matching files exist.
         """
-        p = Path(path)
-        slit_files = p.glob("Slits_*.fits*")
-        slit_dict: Dict[str, SlitTraceSet] = {}
-        for slit_file in slit_files:
-            msc_idx = slit_file.stem.split(".")[0].split("_")[-1][-2:]
-            slit_dict[msc_idx] = SlitTraceSet.from_file(slit_file)
-        return slit_dict
+        return display_geometry.load_slits(path)
 
     def open_raw_file(self, path: str) -> None:
         """Load a raw FITS file and display it in the main Ginga viewer.

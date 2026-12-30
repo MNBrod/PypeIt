@@ -111,6 +111,12 @@ The following describes a typical workflow for using the GUI.
    or selecting it from the drop-down menu next to "Reduce Slit." The selected
    slit is drawn in blue. Use "Display Slits" to show or hide the slit outlines,
    and "Show Labels" to show or hide the slit labels.
+
+   Slits are named by the detector or mosaic they were traced on and their
+   ``SPAT_ID``, e.g. ``MSC03:S406``, followed by the object name from the slit
+   mask design if there is one.  ``SPAT_ID`` values are only unique within one
+   detector or mosaic, so the same ``SPAT_ID`` can appear more than once in the
+   list, each time with a different detector or mosaic.
 #. Pick an option for object extraction. You can either specify an SNR threshold
    for PypeIt to use to automatically detect objects, or manually select an object.
    If you select "Set Manual Extraction," you can click directly on the raw image
@@ -285,7 +291,15 @@ Supported Instruments
 
 The following instruments are currently supported:
 
-- Keck/DEIMOS (``keck_deimos``)
+- Keck/DEIMOS (``keck_deimos``).  The calibrations may be reduced for any
+  combination of single detectors and mosaics; e.g., when a detector is not
+  usable, ``detnum = 1, (2,6), (3,7), (4,8)`` gives a ``Calibrations``
+  folder with ``DET01``, ``MSC02``, ``MSC03``, and ``MSC04`` files.  The
+  viewer draws each set of slits at its place in the display image and
+  reduces each slit with the detector or mosaic it was traced on (e.g.,
+  ``--slitspatnum DET01:41``).  Slits on different detectors or mosaics may
+  have the same ``SPAT_ID``; the detector or mosaic in the slit name (e.g.,
+  ``DET01:S406`` and ``MSC04:S406``) tells them apart.
 - Keck/LRIS red camera with the Mark4 detector, in use since May 2021
   (``keck_lris_red_mark4``).  Data taken with the earlier LRIS red detectors
   and the LRIS blue camera are not supported.  LRIS headers do not record a
@@ -427,7 +441,20 @@ PypeIt ``Spectrograph`` classes (``pypeit/display/qlview/spectrograph_support.py
     Manages the Ginga ``DrawingCanvas`` layer that renders slit polygons
     and optional label text over the raw image.  Maintains a dict of
     ``slit_key`` → ``Polygon`` and provides ``activate`` / ``deactivate``
-    methods to highlight the currently selected slit in blue.
+    methods to highlight the currently selected slit in blue.  A slit key is
+    ``<detname>:S<spat_id>`` (e.g. ``MSC03:S406``; see
+    ``display_geometry.slit_key`` and ``display_geometry.parse_slit_key``),
+    because ``SPAT_ID`` values repeat across detectors and mosaics.  The same
+    key identifies the slit in the slit list, the slit names, the reductions
+    list, and the reduction that is launched.
+
+``display_geometry`` (``pypeit/display/qlview/display_geometry.py``)
+    Maps calibrations (slit traces, object traces, wavelength images, and
+    clicked positions) between the frame of the detector or mosaic they were
+    reduced with and the display image, using the spectrograph's
+    ``qlview_display_transforms``.  Slit traces are keyed by detector or
+    mosaic name (e.g. ``DET01``, ``MSC02``), as recorded in the ``Slits``
+    files.
 
 Data Flow
 ~~~~~~~~~
@@ -450,8 +477,10 @@ Data Flow
 
 #. **Slit rendering** — ``render_slits_cb`` reads ``Slits_*.fits*`` from
    the calibration ``Calibrations/`` directory, loads them as
-   ``SlitTraceSet`` objects, and hands them to ``SlitOverlay.build`` to
-   draw polygons on the ``slit_canvas`` ``DrawingCanvas`` layer.
+   ``SlitTraceSet`` objects keyed by their detector or mosaic name, and hands
+   them to ``SlitOverlay.build``, with the transforms from
+   ``Spectrograph.qlview_display_transforms``, to draw polygons on the
+   ``slit_canvas`` ``DrawingCanvas`` layer.
 
 #. **Reduction** — ``reduce_slit_cb`` assembles the ``pypeit_ql``
    argument list and calls ``ReductionBackend.submit`` on a daemon thread.
@@ -535,6 +564,19 @@ Hooks
     default, the first detector is processed with the ``biasframe``
     parameters; instruments with detector mosaics (e.g. DEIMOS) typically
     concatenate the mosaics along the spatial axis.
+
+``qlview_display_transforms(raw_path=None)``
+    Return a ``dict`` mapping the name of each detector and mosaic in the
+    display image (e.g. ``'DET01'``, ``'MSC02'``) to the 3x3 affine
+    transform from its ``(spec, spat)`` pixel coordinates to ``(row,
+    column)`` in the image returned by ``qlview_display_image``.  The viewer
+    uses these to draw slits, object traces, and wavelengths reduced for any
+    detector or mosaic, and to convert clicked positions back.  By default,
+    only ``DET01`` is included, with the identity transform.  Override this
+    whenever ``qlview_display_image`` is overridden; e.g., DEIMOS maps each
+    mosaic to its place in the concatenated image and each detector first
+    into its mosaic (see
+    :func:`~pypeit.spectrographs.keck_deimos.KeckDEIMOSSpectrograph.qlview_display_transforms`).
 
 Example
 ~~~~~~~

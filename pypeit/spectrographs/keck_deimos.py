@@ -32,7 +32,8 @@ from pypeit.spectrographs.keck_utils import koa_qlview_header_fields
 from pypeit.images.detector_container import DetectorContainer
 from pypeit import dataPaths
 from pypeit.images.mosaic import Mosaic
-from pypeit.core.mosaic import build_image_mosaic, build_image_mosaic_transform
+from pypeit.core.mosaic import build_image_mosaic, build_image_mosaic_transform, prepare_mosaic
+from pypeit.core import transform
 
 from pypeit.par import parset
 from pypeit.spectrographs import slitmask 
@@ -1692,6 +1693,39 @@ class KeckDEIMOSSpectrograph(spectrograph.Spectrograph):
             'filter1': hdr.get('SLITNAME', hdr.get('SLITWIDTH', 'N/A')),
         }
 
+    def _qlview_mosaic_layout(self, hdu=None):
+        """
+        Return the geometry of the mosaics in the quicklook-viewer display
+        image.
+
+        The display image (see :func:`qlview_display_image`) holds the four
+        mosaics (MSC01-MSC04), each constructed exactly as in the reduction,
+        concatenated along the spatial axis.
+
+        Parameters
+        ----------
+        hdu : `astropy.io.fits.HDUList`_, optional
+            The open raw file.  If None, the chips are assumed to be unbinned
+            with their nominal trimmed shape of ``(4096, 2048)``.
+
+        Returns
+        -------
+        :obj:`list`
+            One ``(mosaic, mosaic_shape, tforms)`` tuple per mosaic, in the
+            order of :func:`allowed_mosaics`: the tuple of detector numbers,
+            the shape of the mosaic image, and the list of affine
+            transformations that map each detector's ``(spec, spat)`` pixel
+            coordinates into the mosaic image (as returned by
+            :func:`~pypeit.core.mosaic.prepare_mosaic`).
+        """
+        layout = []
+        for mosaic in self.allowed_mosaics:
+            shape = (4096, 2048) if hdu is None else _deimos_chip_shape(hdu, mosaic[0])
+            msc = self.get_mosaic_par(mosaic, hdu=hdu)
+            mosaic_shape, tforms = prepare_mosaic(shape, list(msc.tform))
+            layout += [(mosaic, mosaic_shape, tforms)]
+        return layout
+
     def qlview_display_image(self, raw_path):
         """
         Construct the quicklook-viewer display image for a raw DEIMOS file.
@@ -1700,7 +1734,9 @@ class KeckDEIMOSSpectrograph(spectrograph.Spectrograph):
         the four mosaics (MSC01-MSC04) using the same transforms as the
         reduction, so that slit traces are registered correctly.  Shorter
         mosaics are zero-padded along the spectral axis, and the four are then
-        concatenated along the spatial axis.
+        concatenated along the spatial axis.  See
+        :func:`qlview_display_transforms` for the location of each detector
+        and mosaic in the image.
 
         Args:
             raw_path (:obj:`str`, `Path`_):
@@ -1713,7 +1749,7 @@ class KeckDEIMOSSpectrograph(spectrograph.Spectrograph):
         # get_rawimage, which does the full detector processing.
         mosaic_images = []
         with io.fits_open(raw_path) as hdu:
-            for mosaic in self.allowed_mosaics:
+            for mosaic, mosaic_shape, tforms in self._qlview_mosaic_layout(hdu=hdu):
                 data = []
                 for chip in mosaic:
                     # Trimmed, re-oriented data in (nspec, nspat) order.
@@ -1721,14 +1757,57 @@ class KeckDEIMOSSpectrograph(spectrograph.Spectrograph):
                     _data = _data.astype(float)
                     _data -= np.median(_oscan.astype(float), axis=1)[:, np.newaxis]
                     data += [_data]
-                msc = self.get_mosaic_par(mosaic, hdu=hdu)
-                mosaic_images += [build_image_mosaic(data, list(msc.tform))[0]]
+                mosaic_images += [build_image_mosaic(data, tforms, mosaic_shape=mosaic_shape)[0]]
 
         # Each mosaic has a different rotation, so their nspec can differ
         # slightly.  Pad them to a common nspec before concatenating.
         max_nspec = max(img.shape[0] for img in mosaic_images)
         return np.concatenate([np.pad(img, ((0, max_nspec - img.shape[0]), (0, 0)))
                                for img in mosaic_images], axis=1)
+
+    def qlview_display_transforms(self, raw_path=None):
+        r"""
+        Return the coordinate transforms from processed detectors and mosaics
+        to the quicklook-viewer display image; see
+        :func:`~pypeit.spectrographs.spectrograph.Spectrograph.qlview_display_transforms`.
+
+        Each mosaic starts at the column of the display image where the
+        previous mosaic ends.  Each detector is mapped first into its mosaic,
+        with the transformation used to build the mosaic, and then to the
+        mosaic's location in the display image.  This allows calibrations
+        reduced for a single detector (e.g., with ``detnum = 1, (2,6), (3,7),
+        (4,8)`` when a detector is not usable) to be shown on the display
+        image.
+
+        Parameters
+        ----------
+        raw_path : :obj:`str`, `Path`_, optional
+            Path to the raw file shown by the viewer, used to set the binning
+            and chip shape.  If None, the chips are assumed to be unbinned with
+            their nominal shape.
+
+        Returns
+        -------
+        :obj:`dict`
+            Mapping of each detector (``'DET01'``-``'DET08'``) and mosaic
+            (``'MSC01'``-``'MSC04'``) name to its :math:`3\times3`
+            affine-transformation matrix.
+        """
+        if raw_path is None:
+            layout = self._qlview_mosaic_layout()
+        else:
+            with io.fits_open(raw_path) as hdu:
+                layout = self._qlview_mosaic_layout(hdu=hdu)
+
+        transforms = {}
+        x_offset = 0
+        for mosaic_id, (mosaic, mosaic_shape, tforms) in enumerate(layout, start=1):
+            strip = transform.affine_transform_series([dict(translation=(0, x_offset))])
+            transforms[Mosaic.get_name(mosaic_id)] = strip
+            for det, tform in zip(mosaic, tforms):
+                transforms[DetectorContainer.get_name(det)] = strip @ tform
+            x_offset += mosaic_shape[1]
+        return transforms
 
 class DEIMOSOpticalModel(OpticalModel):
     """
@@ -1968,6 +2047,27 @@ def indexing(itt, postpix, det=None):
 
     # Return
     return x1, x2, y1, y2, o_x1, o_x2, o_y1, o_y2
+
+
+def _deimos_chip_shape(hdu, chipno):
+    """
+    Return the shape of the trimmed data of one DEIMOS chip, as read by
+    :func:`deimos_read_1chip`, using only its header.
+
+    Parameters
+    ----------
+    hdu : `astropy.io.fits.HDUList`_
+        The open raw file.
+    chipno : :obj:`int`
+        The 1-indexed chip number.
+
+    Returns
+    -------
+    :obj:`tuple`
+        The ``(nspec, nspat)`` shape of the chip data.
+    """
+    (x1, x2), (y1, y2) = parse.load_sections(hdu[chipno].header['DATASEC'])
+    return (x2 - x1, y2 - y1)
 
 
 def deimos_read_1chip(hdu,chipno):

@@ -17,8 +17,6 @@ from typing import Dict, List, Optional, Tuple
 
 from astropy.io import fits
 
-from pypeit.images.detector_container import DetectorContainer
-from pypeit.images.mosaic import Mosaic
 from pypeit.spectrographs.spectrograph import Spectrograph
 from pypeit.spectrographs.util import load_spectrograph, spectrograph_classes
 
@@ -176,23 +174,3 @@ def get_header_info(spec: Spectrograph, path: str, mode: str, logger) -> Dict[st
     with fits.open(path) as hdul:
         return spec.qlview_reduced_info(hdul[0].header)
 
-
-def det_label(spec: Spectrograph, det_id: str) -> str:
-    """Return the detector/mosaic name for a slit-trace index.
-
-    Parameters
-    ----------
-    spec : Spectrograph
-        Active spectrograph.
-    det_id : str
-        Zero-padded detector or mosaic index taken from a ``Slits`` file name
-        (e.g. ``"01"``).
-
-    Returns
-    -------
-    str
-        E.g. ``"MSC01"`` for spectrographs with detector mosaics, otherwise
-        ``"DET01"``.
-    """
-    prefix = Mosaic.name_prefix if spec.allowed_mosaics else DetectorContainer.name_prefix
-    return f'{prefix}{det_id}'

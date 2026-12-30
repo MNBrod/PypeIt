@@ -2694,3 +2694,34 @@ class Spectrograph:
         par = self.default_pypeit_par()['calibrations']['biasframe']
         img = buildimage.buildimage_fromlist(self, 1, par, [str(raw_path)], mosaic=False)
         return img.image
+
+    def qlview_display_transforms(self, raw_path=None):
+        r"""
+        Return the coordinate transforms from processed detectors and mosaics
+        to the quicklook-viewer display image.
+
+        The viewer uses these to draw calibrations (e.g., slit edges), which
+        are in the frame of the detector or mosaic they were reduced with, on
+        the image returned by :func:`qlview_display_image`.  By default, the
+        display image is the first detector, so only ``DET01`` is included and
+        its transform is the identity.
+
+        Parameters
+        ----------
+        raw_path : :obj:`str`, `Path`_, optional
+            Path to the raw file shown by the viewer.  Spectrographs whose
+            display layout depends on the file (e.g., on its binning) use it;
+            if None, they adopt a nominal layout.
+
+        Returns
+        -------
+        :obj:`dict`
+            Mapping of each detector or mosaic name (e.g. ``'DET01'``,
+            ``'MSC02'``) that appears in the display image to the
+            :math:`3\times3` affine-transformation matrix that maps
+            ``(spec, spat)`` pixel coordinates in its processed image to
+            ``(row, column)`` coordinates in the display image; see
+            :func:`~pypeit.core.transform.coordinate_transform_2d`.  Detectors
+            and mosaics not in the display image are not included.
+        """
+        return {DetectorContainer.get_name(1): np.identity(3)}
